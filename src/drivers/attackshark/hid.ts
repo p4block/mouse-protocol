@@ -159,6 +159,8 @@ const attackShark = (model: string, battery?: ReceiverModel["battery"]): Receive
  * Shark ids: HarukaYamamoto0/attack-shark-x11-driver src/core/devices.ts.
  */
 const X11_MODEL_ID = 0x55;
+const DELUX_M900_PRO_MODEL_ID = 0x3d;
+const DELUX_M900_PRO_WIRED_PID = 0xfa24;
 const X11_RECEIVER_MODELS: ReadonlyMap<number, ReceiverModel> = new Map([
   [X11_MODEL_ID, attackShark("X11", "percent")],
   // xb-bx/attack-shark-r1-driver reports charge as p2 * 10.
@@ -180,6 +182,7 @@ const X11_RECEIVER_MODELS: ReadonlyMap<number, ReceiverModel> = new Map([
   [0xea, attackShark("V3")],
   // docs/delux-m600-pro-testing.md
   [DELUX_M600_PRO_MODEL_ID, { brand: "Delux", name: "Delux M600 Pro (Wireless)", battery: "percent" }],
+  [DELUX_M900_PRO_MODEL_ID, { brand: "Delux", name: "Delux M900 Pro (Wireless)", battery: "percent" }],
 ]);
 
 // ── 0x25a7 protocol (GearHub / MU class) ─────────────────────────────────
@@ -520,6 +523,10 @@ type ProtocolFamily = "1d57" | "1d57-x11" | "25a7" | "373e" | null;
 
 function detectFamily(device: HIDDevice): ProtocolFamily {
   if (device.vendorId === VID_1D57) {
+    if (device.productId === DELUX_M900_PRO_WIRED_PID) {
+      return device.collections.length === 0 || device.collections.some((collection) =>
+        collection.usagePage === X11_CONFIG_USAGE_PAGE || hasFeatureReports(collection)) ? "1d57" : null;
+    }
     if (/delux/i.test(device.productName || "")
       || DELUX_UNBRANDED_PRODUCT_IDS.has(device.productId)) return null;
     // Native HID adapters (Tauri's TauriHidDevice, the Node/Bridge adapter)
@@ -678,9 +685,9 @@ export class AttackSharkHidClient {
 
   /** True when this unit's DPI report 0x04 can be driven. */
   private get x11DpiSupported(): boolean {
-    return this.family === "1d57-x11"
+    return this.m900ProWired || (this.family === "1d57-x11"
       && this.x11ConfigReachable
-      && X11_DPI_PIDS.has(this.device.productId);
+      && X11_DPI_PIDS.has(this.device.productId));
   }
 
   private get x3Active(): boolean {
@@ -730,6 +737,9 @@ export class AttackSharkHidClient {
       }
       return;
     }
+    if (packet[0] === BATTERY_REPORT_ID && packet[2] === 0x40) {
+      this.m900ProSeen = packet[1] === DELUX_M900_PRO_MODEL_ID;
+    }
     if (packet[0] === BATTERY_REPORT_ID && X11_RECEIVER_MODELS.has(packet[1])) {
       const runtime = x11RuntimeFor(this.device.productId);
       // A different mouse behind the same PID: its table is not the cached one.
@@ -743,6 +753,7 @@ export class AttackSharkHidClient {
         this.x11LastButtons = null;
         this.x11ButtonRevision = null;
       }
+      if (runtime.modelId !== packet[1]) this.m900ProLod = null;
       runtime.modelId = packet[1];
       if (packet[1] === X11_MODEL_ID && (packet[2] === 0x10 || packet[2] === 0x40)) {
         this.x11ActivityAt = Date.now();
@@ -779,6 +790,10 @@ export class AttackSharkHidClient {
   }
 
   async close(): Promise<void> {
+    this.m900ProSeen = false;
+    this.m900ProWired = false;
+    this.m900ProWiredDpi = null;
+    this.m900ProLod = null;
     this.lastStatus = null;
     this.x11ActivityAt = null;
     if (this.listening) {
@@ -798,6 +813,59 @@ export class AttackSharkHidClient {
     return x11RuntimeFor(this.device.productId).modelId;
   }
 
+  private get m900ProLodReachable(): boolean {
+    return this.m900ProWired || (this.family === "1d57-x11" && this.device.productId === X11_WIRELESS_PID
+      && this.m900ProSeen && this.receiverModelId === DELUX_M900_PRO_MODEL_ID && this.x11ConfigReachable);
+  }
+
+  private m900ProSeen = false;
+  private m900ProWired = false;
+  private get m900ProCable(): boolean {
+    return this.device.vendorId === VID_1D57 && this.device.productId === DELUX_M900_PRO_WIRED_PID;
+  }
+  private m900ProWiredDpi: X11DpiState | null = null;
+  private m900ProLod: "Low" | "High" | null = null;
+
+  private async readM900ProSensorReport(): Promise<Uint8Array | null> {
+    const size = this.m900ProCable ? 52 : 56;
+    const attempts = this.x11QueryWaitMs === undefined ? 3 : 1;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      const reply = await this.queryX11Report(X11_DPI_REPORT_ID, undefined, false, size);
+      if (!reply) return null;
+      const report = reply[0] === size
+        ? Uint8Array.of(X11_DPI_REPORT_ID, ...reply.subarray(0, size - 1))
+        : reply.subarray(0, size);
+      if (report.length !== size || report[0] !== X11_DPI_REPORT_ID || report[1] !== size
+        || report[2] !== 1 || (report[3] >> 4) > 1) continue;
+      const checksum = report.subarray(3, 50).reduce((sum, byte) => sum + byte, 0);
+      if (checksum === ((report[50] << 8) | report[51])) return report;
+    }
+    return null;
+  }
+
+  private async readM900ProWiredDpi(): Promise<X11DpiState | null> {
+    const report = await this.readM900ProSensorReport();
+    if (!report) return null;
+    this.m900ProLod = report[3] >> 4 === 1 ? "High" : "Low";
+    // The short wired report uses 0x34 in its length byte. The DPI codec
+    // expects 0x38, and the length byte is outside the checksum.
+    report[1] = 0x38;
+    const decoded = decodeX11DpiReport(report);
+    if (!decoded) return null;
+    this.m900ProWiredDpi = { ...decoded, stages: [...decoded.stages] };
+    return this.m900ProWiredDpi;
+  }
+
+  private async readM900ProPollingRate(): Promise<number> {
+    const attempts = this.x11QueryWaitMs === undefined ? 3 : 1;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      const report = await this.queryX11Report(POLLING_REPORT_ID);
+      const rate = report && decodeX11PollingReport(report);
+      if (rate) return rate;
+    }
+    return 0;
+  }
+
   /** The model a receiver message identified, if any. */
   private get receiverModel(): ReceiverModel | undefined {
     const modelId = this.receiverModelId;
@@ -805,6 +873,7 @@ export class AttackSharkHidClient {
   }
 
   displayName(): string {
+    if (this.m900ProCable) return "Delux M900 Pro Ultra-light (Wired)";
     // The shared 0xfa60 receiver names its paired mouse only through the
     // model id in its messages; prefer that once one has arrived.
     const identified = this.receiverModel;
@@ -822,7 +891,7 @@ export class AttackSharkHidClient {
   }
 
   deviceBrand(): "Attack Shark" | "Delux" {
-    return this.receiverModel?.brand ?? "Attack Shark";
+    return this.m900ProCable ? "Delux" : this.receiverModel?.brand ?? "Attack Shark";
   }
 
   isWireless(): boolean {
@@ -914,7 +983,21 @@ export class AttackSharkHidClient {
     let firmware: string[] = [];
 
     if (this.family === "1d57") {
-      pollingRateHz = await this.read1d57PollingRate().catch(() => 0);
+      if (this.m900ProCable && !this.m900ProWired) {
+        this.m900ProWired = await this.exclusive(async () => {
+          const attempts = this.x11QueryWaitMs === undefined ? 3 : 1;
+          for (let attempt = 0; attempt < attempts; attempt++) {
+            const reply = await this.queryX11Report(X11_VERSION_REPORT_ID, 0x00).catch(() => null);
+            if (!reply) continue;
+            const data = reply[0] === X11_VERSION_REPORT_ID ? reply.subarray(1) : reply;
+            if (data.length >= 7 && data[0] === 0x08 && data[1] === DELUX_M900_PRO_MODEL_ID) return true;
+          }
+          return false;
+        });
+      }
+      pollingRateHz = this.m900ProCable
+        ? await this.exclusive(() => this.readM900ProPollingRate()).catch(() => 0)
+        : await this.read1d57PollingRate().catch(() => 0);
     }
     if (this.family === "25a7") {
       const result = await this.read25a7Status().catch(() => null);
@@ -946,7 +1029,26 @@ export class AttackSharkHidClient {
         }
       });
     }
-    const cachedDpi = this.x11DpiSupported ? x11DpiStateFor(this.device.productId) : null;
+    if (this.m900ProCable && this.m900ProWiredDpi === null) {
+      await this.exclusive(() => this.readM900ProWiredDpi()).catch(() => null);
+    }
+    if (!this.m900ProWired && this.m900ProLodReachable && this.m900ProLod === null) {
+      await this.exclusive(async () => {
+        try {
+          const report = await this.readM900ProSensorReport();
+          if (report && this.m900ProLodReachable) {
+            this.m900ProLod = report[3] >> 4 === 1 ? "High" : "Low";
+            if (!this.m900ProWired) x11DpiStateFor(this.device.productId).base = report;
+          }
+        } catch {
+          // A sleeping mouse or unavailable feature collection leaves LOD hidden.
+        }
+      });
+    }
+    const m900ProLod = this.m900ProLodReachable ? this.m900ProLod : null;
+    const cachedDpi = this.m900ProCable
+      ? this.m900ProWiredDpi
+      : this.x11DpiSupported ? x11DpiStateFor(this.device.productId) : null;
     const dpiState = confirmedX11 && !cachedDpi?.base ? null : cachedDpi;
     if (dpiState) {
       dpi = dpiState.stages[dpiState.activeStage - 1] ?? 0;
@@ -972,9 +1074,9 @@ export class AttackSharkHidClient {
       name: this.displayName(),
       ui: {
         family: "attackshark",
-        settingsReady: this.family === "1d57"
-          || this.family === "25a7"
-          || (this.family === "1d57-x11" && this.x11ConfigReachable),
+        settingsReady: this.m900ProCable ? this.m900ProWired && dpiState !== null
+          : this.family === "1d57" || this.family === "25a7"
+            || (this.family === "1d57-x11" && this.x11ConfigReachable),
         hideUnsupportedPollingRates: true,
         hideProcessingCard: !x11Processing,
         showAdvancedSection: x11Processing || power !== null,
@@ -996,7 +1098,9 @@ export class AttackSharkHidClient {
             || this.device.collections.some((collection) => declaresInputReport(collection, BATTERY_REPORT_ID))
             || (this.x11RebuiltConfig
               && this.device.collections.some((collection) => collection.usagePage === X11_BATTERY_USAGE_PAGE))),
-        statusNote: this.family === "1d57-x11" && !this.x11ConfigReachable
+        statusNote: this.m900ProCable && (!this.m900ProWired || dpiState === null)
+          ? "The mouse did not confirm its wired settings. Reconnect it to try again."
+          : this.family === "1d57-x11" && !this.x11ConfigReachable
           ? "Status only: this mouse's settings channel is not reachable from a browser and needs a native driver."
           : undefined,
         ...(dpiState
@@ -1041,12 +1145,29 @@ export class AttackSharkHidClient {
       supportedPollingRates: this.getSupportedPollingRates(),
       activeProfile: null,
       connectionType: this.isWireless() ? "Wireless" : "Wired",
-      liftOffDistance: null,
+      liftOffDistance: m900ProLod,
+      ...(m900ProLod !== null ? { supportedLiftOffDistances: [...X3_LOD] } : {}),
       firmware,
     };
   }
 
   async setPollingRate(pollingRateHz: number): Promise<number> {
+    if (this.m900ProCable && !this.m900ProWired) throw new Error("The M900 Pro did not confirm its identity.");
+    if (this.m900ProWired) {
+      const entry = POLLING_RATES_1D57.find(([, hz]) => hz === pollingRateHz);
+      if (!entry) throw new RangeError(`This mouse does not support ${pollingRateHz} Hz.`);
+      return this.exclusive(async () => {
+        if (await this.readM900ProPollingRate() !== pollingRateHz) {
+          await this.write1d57PollingRate(entry[0]);
+          if (await this.readM900ProPollingRate() !== pollingRateHz) {
+            throw new Error("The M900 Pro did not confirm the polling rate.");
+          }
+        }
+        if (this.lastStatus) this.lastStatus = { ...this.lastStatus, pollingRateHz };
+        return pollingRateHz;
+      });
+    }
+
     if (this.x3Active) {
       if (!X3_POLLING_RATES.includes(pollingRateHz as X3PollingHz)) {
         throw new Error(`This mouse does not support ${pollingRateHz} Hz.`);
@@ -1111,7 +1232,8 @@ export class AttackSharkHidClient {
    * when there is one so bytes the edit does not touch are kept.
    */
   private async writeX11Dpi(): Promise<void> {
-    const state = x11DpiStateFor(this.device.productId);
+    const state = this.m900ProWired ? this.m900ProWiredDpi : x11DpiStateFor(this.device.productId);
+    if (!state) throw new Error("The M900 Pro did not return its live sensor settings.");
     const report = buildX11DpiReport({
       stages: state.stages,
       activeStage: state.activeStage,
@@ -1121,6 +1243,16 @@ export class AttackSharkHidClient {
       enabledMask: state.enabledMask,
       base: state.base,
     });
+    if (this.m900ProWired) {
+      report[1] = report.length;
+      await this.sendConfigReport(X11_DPI_REPORT_ID, report.subarray(1));
+      const verified = await this.readM900ProWiredDpi();
+      if (!verified || verified.activeStage !== state.activeStage
+        || verified.stages.some((dpi, stage) => dpi !== state.stages[stage])) {
+        throw new Error("The M900 Pro did not confirm the DPI settings.");
+      }
+      return;
+    }
     if (this.x11ReadBack) await this.sendX11Confirmed(report);
     else await this.sendConfigReport(X11_DPI_REPORT_ID, report.subarray(1));
     state.base = report.slice();
@@ -1135,6 +1267,7 @@ export class AttackSharkHidClient {
    * otherwise fall back to the product id.
    */
   private x11UsesShortDpiReport(): boolean {
+    if (this.m900ProWired) return true;
     const declared = x11ConfigReportBytes(this.device);
     if (declared === 51) return true;
     if (declared === 55) return false;
@@ -1310,18 +1443,34 @@ export class AttackSharkHidClient {
    * returns stale buffer contents. Null when the mouse never gets ready
    * (asleep or out of range).
    */
-  private async queryX11Report(reportId: number, flag?: number, scan = false): Promise<Uint8Array | null> {
+  private async queryX11Report(reportId: number, flag?: number, scan = false, size?: number): Promise<Uint8Array | null> {
     const request = buildX11QueryRequest(reportId, flag);
-    const wireless = this.isWireless();
-    const attempts = !scan && wireless && this.x11QueryWaitMs === undefined ? X11_RECEIVER_QUERY_ATTEMPTS : 1;
-    const wait = this.x11QueryWaitMs ?? (wireless ? X11_RECEIVER_QUERY_WAIT_MS : X11_WIRED_QUERY_WAIT_MS);
+    if (size !== undefined) request[1] = size;
+    const slowReply = this.isWireless() || this.device.productId === DELUX_M900_PRO_WIRED_PID;
+    const attempts = !scan && slowReply && this.x11QueryWaitMs === undefined ? X11_RECEIVER_QUERY_ATTEMPTS : 1;
+    const wait = this.x11QueryWaitMs ?? (slowReply ? X11_RECEIVER_QUERY_WAIT_MS : X11_WIRED_QUERY_WAIT_MS);
+    let reopened = false;
     for (let attempt = 0; attempt < attempts; attempt++) {
       if (scan && !this.x11ReadBack) return null;
-      await this.sendConfigReport(X11_QUERY_REPORT_ID, request, undefined, scan ? this.x11ScanGapMs : undefined);
-      await this.delay(wait);
-      const ready = this.copyView(await this.run(() => this.device.receiveFeatureReport(X11_QUERY_REPORT_ID)));
-      if (x11QueryReady(ready)) {
-        return this.copyView(await this.run(() => this.device.receiveFeatureReport(reportId)));
+      try {
+        await this.sendConfigReport(X11_QUERY_REPORT_ID, request, undefined, scan ? this.x11ScanGapMs : undefined);
+        await this.delay(wait);
+        const ready = this.copyView(await this.run(() => this.device.receiveFeatureReport(X11_QUERY_REPORT_ID)));
+        if (x11QueryReady(ready)) {
+          return this.copyView(await this.run(() => this.device.receiveFeatureReport(reportId)));
+        }
+      } catch (error) {
+        if (!this.m900ProCable) throw error;
+        if (!reopened && error instanceof Error && /HID interface is not open/i.test(error.message)) {
+          // Bridge can reuse the browser-side object after USB re-enumeration
+          // while its native handle has already been dropped.
+          reopened = true;
+          await this.device.close().catch(() => undefined);
+          await this.device.open();
+          attempt--;
+          continue;
+        }
+        if (attempt + 1 === attempts) throw error;
       }
     }
     return null;
@@ -1357,6 +1506,11 @@ export class AttackSharkHidClient {
    */
   private async x11DpiForEdit(): Promise<X11DpiState> {
     this.requireX11Dpi();
+    if (this.m900ProWired) {
+      const state = await this.readM900ProWiredDpi();
+      if (!state) throw new Error("The M900 Pro did not return its live sensor settings.");
+      return state;
+    }
     if (this.x11ReadBack && !(await this.readX11DpiState())
       && x11RuntimeFor(this.device.productId).readBackWorks) {
       throw new Error("The mouse did not answer; move it to wake it up and try again.");
@@ -1732,6 +1886,28 @@ export class AttackSharkHidClient {
   }
 
   async setLiftOffDistance(lod: NonNullable<MouseStatus["liftOffDistance"]>): Promise<string> {
+    if (this.m900ProLodReachable) {
+      if (lod !== "Low" && lod !== "High") throw new RangeError("Lift-off distance must be Low (1 mm) or High (2 mm).");
+      return this.exclusive(async () => {
+        const report = await this.readM900ProSensorReport();
+        if (!report || !this.m900ProLodReachable) throw new Error("The M900 Pro did not return its live sensor settings.");
+        const value = (report[3] & 0x0f) | (lod === "High" ? 0x10 : 0);
+        const checksum = ((report[50] << 8) | report[51]) + value - report[3];
+        report[3] = value;
+        report[50] = checksum >> 8;
+        report[51] = checksum & 0xff;
+        await this.sendConfigReport(X11_DPI_REPORT_ID, new Uint8Array(report.subarray(1)));
+        const applied = await this.readM900ProSensorReport();
+        if (!applied || !this.m900ProLodReachable || applied[3] !== value) {
+          this.m900ProLod = null;
+          throw new Error("The M900 Pro did not confirm the lift-off distance.");
+        }
+        this.m900ProLod = lod;
+        if (!this.m900ProWired) x11DpiStateFor(this.device.productId).base = applied;
+        return lod;
+      });
+    }
+
     this.requireX3();
     const index = (X3_LOD as readonly string[]).indexOf(lod);
     if (index < 0) throw new RangeError("Lift-off distance must be Low (1 mm) or High (2 mm).");
@@ -1885,7 +2061,10 @@ export class AttackSharkHidClient {
    * a task already running here.
    */
   private exclusive<T>(task: () => Promise<T>): Promise<T> {
-    if (this.family === "1d57-x11" && this.isWireless()) {
+    if (this.m900ProCable && globalThis.navigator?.locks) {
+      return globalThis.navigator.locks.request("openmouse:hid:1d57:fa24", task).then((result) => result);
+    }
+    if (this.m900ProCable || (this.family === "1d57-x11" && this.isWireless())) {
       const receiver = x11ReceiverQueue(this.device.productId);
       const next = receiver.exchange.then(task, task);
       receiver.exchange = next.catch(() => undefined);
