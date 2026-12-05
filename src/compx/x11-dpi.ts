@@ -150,7 +150,7 @@ export interface X11DpiReadBack extends X11DpiConfig {
   base: Uint8Array;
 }
 
-function checksum(buffer: Uint8Array): number {
+export function x11DpiChecksum(buffer: Uint8Array): number {
   let sum = 0;
   for (let i = 3; i <= 49; i++) sum = (sum + buffer[i]) & 0xffff;
   return sum;
@@ -213,7 +213,7 @@ export function buildX11DpiReport(config: X11DpiConfig): Uint8Array<ArrayBuffer>
   buffer[24] = config.activeStage;
   if (!base) buffer[49] = 0x02;
 
-  const sum = checksum(buffer);
+  const sum = x11DpiChecksum(buffer);
   buffer[50] = (sum >> 8) & 0xff;
   buffer[51] = sum & 0xff;
 
@@ -237,7 +237,7 @@ export function decodeX11DpiReport(data: Uint8Array): X11DpiReadBack | null {
   if (buffer.length < 52) return null;
   if (buffer[0] !== X11_DPI_REPORT_ID || buffer[1] !== 0x38 || buffer[2] !== 0x01) return null;
   const expected = ((buffer[50] << 8) | buffer[51]) & 0xffff;
-  if (checksum(buffer) !== expected) return null;
+  if (x11DpiChecksum(buffer) !== expected) return null;
 
   const stages: number[] = [];
   for (let i = 0; i < X11_DPI_STAGE_COUNT; i++) {

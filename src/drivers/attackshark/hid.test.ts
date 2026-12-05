@@ -795,124 +795,174 @@ test("an X11 receiver whose config channel the browser exposes is X11, not R1", 
   assert.equal(deviceBrand(client), "Delux");
 });
 
-test("the captured M900 Pro receiver report identifies the mouse and battery", async () => {
+// Captured on the M900 Pro Ultra-light 1K. USB returned the same sensor data
+// in a 52-byte frame with length 0x34, through the 0xa0 read handshake.
+const M900_PRO_SENSOR = Uint8Array.from(Buffer.from(
+  "04380100013f2020122f384b75810000000000000001000002ff000000ff000000ffffff0000ffffff00ffff4000ffffff020f7200000000",
+  "hex",
+));
+
+function m900ProFixture({ wired = false, model = 0x3d as number | null, receiverWriteGapMs = 0 } = {}) {
   resetAttackSharkX11RuntimeState();
-  const { unit, listeners } = linuxX11Receiver(55);
-  const client = new AttackSharkHidClient(unit, { batteryWaitMs: 0 });
-  await client.open();
-
-  const battery = Uint8Array.of(0x3d, 0x40, 0x01, 0x25);
-  listeners.get("inputreport")?.({ reportId: 0x03, data: new DataView(battery.buffer) });
-
-  const status = await client.readStatus();
-  assert.equal(status.name, "Delux M900 Pro (Wireless)");
-  assert.equal(status.brand, "Delux");
-  assert.equal(status.batteryPercent, 37);
-});
-
-test("the M900 Pro cable identity requires the matching live model reply", async () => {
-  for (const model of [0x3d, 0x55, null]) {
-    const { unit, sent } = linuxX11Receiver(51);
-    const wired = {
-      ...unit,
-      productId: 0xfa24,
-      productName: "USB Gaming Mouse",
+  const { unit, sent, listeners } = linuxX11Receiver(wired ? 51 : 55);
+  const sensor = M900_PRO_SENSOR.slice(0, wired ? 52 : 56);
+  sensor[1] = sensor.length;
+  if (wired) {
+    Object.assign(unit, { productId: 0xfa24, productName: "USB Gaming Mouse" });
+    // The browser may omit the polling report from its collection metadata.
+    Object.assign(unit, {
       collections: unit.collections.map((collection) => ({
         ...collection,
         featureReports: collection.featureReports.filter((report) => report.reportId !== 0x06),
       })),
-    } as HIDDevice;
-    const sensor = Uint8Array.from(Buffer.from(
-      "04340100013f2020122f384b75810000000000000001000002ff000000ff000000ffffff0000ffffff00ffff4000ffffff020f72", "hex"));
-    if (model === 0x3d) {
-      // The first browser-side handle after replug points to a closed native path.
-      const send = wired.sendFeatureReport.bind(wired);
-      const close = wired.close.bind(wired);
-      let staleHandle = true;
-      Object.assign(wired, { opened: true });
-      wired.close = async () => { staleHandle = false; await close(); };
-      wired.sendFeatureReport = async (id, data) => {
-        if (staleHandle) throw new Error("the HID interface is not open");
-        await send(id, data);
-      };
+    });
+  }
+
+  let versionModel = model;
+  let staleHandle = false;
+  const sensorRead = Promise.withResolvers<void>();
+  const send = unit.sendFeatureReport.bind(unit);
+  const close = unit.close.bind(unit);
+  unit.close = async () => { staleHandle = false; await close(); };
+  unit.sendFeatureReport = async (id, data) => {
+    if (staleHandle) throw new Error("the HID interface is not open");
+    await send(id, data);
+  };
+  unit.receiveFeatureReport = async (id) => {
+    if (id === 0xa0) return new DataView(Uint8Array.of(1, 0, 0, 0, 0, 0, 0).buffer);
+    if (id === 0x0b) {
+      if (versionModel === null) throw new DOMException("Unavailable version report", "NetworkError");
+      return new DataView(Uint8Array.of(8, versionModel, 0x70, 0x83, 1, 1, 0).buffer);
     }
-    wired.receiveFeatureReport = async (id) => {
-      if (id === 0xa0) return new DataView(Uint8Array.of(1, 0, 0, 0, 0, 0, 0).buffer);
-      if (id === 0x0b) {
-        if (model === null) throw new DOMException("Unavailable version report", "NetworkError");
-        return new DataView(Uint8Array.of(8, model, 0x70, 0x83, 1, 1, 0).buffer);
-      }
-      if (id === 0x04) {
-        const write = sent.findLast((report) => report.reportId === 0x04);
-        return new DataView(write ? Uint8Array.of(0x04, ...write.data).buffer : sensor.buffer);
-      }
-      if (id === 0x06) {
-        const write = sent.findLast((report) => report.reportId === 0x06);
-        return new DataView(write ? Uint8Array.of(...write.data).buffer : Uint8Array.of(9, 1, 2, 0xfd, 0, 0, 0, 0).buffer);
-      }
-      throw new Error("No polling reply");
-    };
-    const client = new AttackSharkHidClient(wired, { x11QueryWaitMs: 0 });
-    const status = await client.readStatus();
-    assert.equal(status.brand, "Delux");
-    assert.equal(status.name, "Delux M900 Pro Ultra-light (Wired)");
-    assert.equal(sent.filter((report) => report.reportId === 0xa0).some((report) => report.data[0] === 0x0b), true);
-    if (model === 0x3d) {
-      assert.equal(status.dpi, 2000);
-      assert.deepEqual(status.dpiStages, [800, 2000, 2400, 3200, 5000, 22000]);
-      assert.equal(status.pollingRateHz, 500);
-      assert.equal(await client.setPollingRate(1000), 1000);
-      assert.deepEqual(sent.find((report) => report.reportId === 0x06)?.data, [9, 1, 1, 0xfe, 0, 0, 0, 0]);
-      assert.equal(status.liftOffDistance, "Low");
-      assert.equal(await client.setLiftOffDistance("High"), "High");
-      assert.ok(sent.some((report) => report.reportId === 0xa0 && report.data[0] === 0x04 && report.data[1] === 52));
-      const expected = sensor.slice();
-      expected[3] = 0x10;
-      expected[51] = 0x82;
-      assert.deepEqual(sent.find((report) => report.reportId === 0x04)?.data, [...expected.subarray(1)]);
-      assert.equal(await client.setDpiStageValue(1, 1600), 1600);
-      const editedDpi = sent.findLast((report) => report.reportId === 0x04)?.data;
-      assert.equal(editedDpi?.[0], 0x34);
-      assert.equal(editedDpi?.[2], 0x10);
-    } else {
-      assert.equal(status.dpi, 2000);
-      assert.equal(status.ui?.settingsReady, false);
-      await assert.rejects(() => client.setPollingRate(1000), /confirm its identity/);
-      assert.equal(status.liftOffDistance, null);
-      await assert.rejects(() => client.setLiftOffDistance("High"));
-      assert.ok(!sent.some((report) => report.reportId === 0x04));
+    const write = sent.findLast((report) => report.reportId === id);
+    if (id === 0x04) {
+      sensorRead.resolve();
+      return new DataView(write ? Uint8Array.of(id, ...write.data).buffer : sensor.buffer);
     }
+    assert.equal(id, 0x06);
+    return new DataView(Uint8Array.of(...(write?.data ?? [9, 1, 2, 0xfd, 0, 0, 0, 0])).buffer);
+  };
+  const client = new AttackSharkHidClient(unit, { batteryWaitMs: 0, x11QueryWaitMs: 0, receiverWriteGapMs });
+  return {
+    client, sent, sensor, sensorRead: sensorRead.promise,
+    pushModel(id: number) {
+      listeners.get("inputreport")?.({ reportId: 3, data: new DataView(Uint8Array.of(id, 0x40, 1, 37).buffer) });
+    },
+    replaceNativeHandle(nextModel: number) {
+      Object.assign(unit, { opened: true });
+      staleHandle = true;
+      versionModel = nextModel;
+    },
+  };
+}
+
+test("the M900 Pro receiver reports its identity, battery and live DPI stages", async () => {
+  const { client, pushModel } = m900ProFixture();
+  await client.open();
+  pushModel(0x3d);
+  const status = await client.readStatus();
+  assert.equal(status.name, "Delux M900 Pro (Wireless)");
+  assert.equal(status.brand, "Delux");
+  assert.equal(status.batteryPercent, 37);
+  assert.deepEqual(status.dpiStages, [800, 2000, 2400, 3200, 5000, 22000]);
+});
+
+test("M900 Pro DPI edits retain unrelated sensor bytes over USB and wireless", async () => {
+  for (const wired of [false, true]) {
+    const { client, pushModel, sent, sensor } = m900ProFixture({ wired });
+    await client.open();
+    if (!wired) pushModel(0x3d);
+    await client.readStatus();
+    assert.equal(await client.setDpiStageValue(0, 1200), 1200);
+    const expected = sensor.slice();
+    expected[8] = 0x1c; // 1200 DPI; byte 9 must retain the live 2000 DPI.
+    expected[51] += expected[8] - sensor[8];
+    assert.deepEqual(sent.filter((report) => report.reportId === 0x04), [
+      { reportId: 0x04, data: [...expected.subarray(1)] },
+    ]);
   }
 });
 
-test("M900 Pro lift-off edits preserve the rest of the live report", async () => {
-  resetAttackSharkX11RuntimeState();
-  const { unit, sent, listeners } = linuxX11Receiver(55);
-  const original = Uint8Array.from("04 38 01 00 01 3f 20 20 12 2f 38 4b 75 81 00 00 00 00 00 00 00 01 00 00 02 ff 00 00 00 ff 00 00 00 ff ff ff 00 00 ff ff ff 00 ff ff 40 00 ff ff ff 02 0f 72 00 00 00 00".split(" "), (byte) => parseInt(byte, 16));
-  unit.receiveFeatureReport = async (id) => {
-    if (id === 0xa0) return new DataView(Uint8Array.of(1, 0, 0, 0, 0, 0, 0).buffer);
-    assert.equal(id, 0x04);
-    const write = sent.findLast((report) => report.reportId === 0x04);
-    return new DataView(write ? Uint8Array.of(0x04, ...write.data).buffer : original.buffer);
-  };
-  const client = new AttackSharkHidClient(unit, { batteryWaitMs: 0, x11QueryWaitMs: 0, receiverWriteGapMs: 0 });
-  await client.open();
-  const battery = Uint8Array.of(0x3d, 0x40, 0x01, 0x25);
-  listeners.get("inputreport")?.({ reportId: 0x03, data: new DataView(battery.buffer) });
+test("the M900 Pro cable recovers a closed native handle and verifies polling and lift-off writes", async () => {
+  const { client, replaceNativeHandle, sent, sensor } = m900ProFixture({ wired: true });
+  replaceNativeHandle(0x3d);
+  const status = await client.readStatus();
+  assert.equal(status.brand, "Delux");
+  assert.equal(status.name, "Delux M900 Pro Ultra-light (Wired)");
+  assert.deepEqual(status.dpiStages, [800, 2000, 2400, 3200, 5000, 22000]);
+  assert.equal(status.pollingRateHz, 500);
+  assert.equal(await client.setPollingRate(1000), 1000);
+  assert.deepEqual(sent.find((report) => report.reportId === 0x06)?.data, [9, 1, 1, 0xfe, 0, 0, 0, 0]);
+  assert.equal(status.liftOffDistance, "Low");
+  assert.equal(await client.setLiftOffDistance("High"), "High");
+  const expected = sensor.slice();
+  expected[3] = 0x10;
+  expected[51] = 0x82;
+  assert.deepEqual(sent.find((report) => report.reportId === 0x04)?.data, [...expected.subarray(1)]);
+});
 
+test("M900 Pro cable edits require live identity after the native handle is replaced", async () => {
+  for (const edit of [
+    (client: AttackSharkHidClient) => client.setDpiStageValue(0, 1200),
+    (client: AttackSharkHidClient) => client.setLiftOffDistance("High"),
+    (client: AttackSharkHidClient) => client.setPollingRate(1000),
+  ]) {
+    const { client, replaceNativeHandle, sent } = m900ProFixture({ wired: true });
+    assert.equal((await client.readStatus()).ui?.settingsReady, true);
+    replaceNativeHandle(0x55);
+    await assert.rejects(() => edit(client), /M900 Pro/);
+    assert.equal((await client.readStatus()).ui?.settingsReady, false);
+    assert.ok(sent.every((report) => report.reportId === 0xa0));
+    replaceNativeHandle(0x3d);
+    assert.equal((await client.readStatus()).ui?.settingsReady, true);
+  }
+});
+
+test("the M900 Pro cable without a version reply exposes read-only DPI", async () => {
+  const { client, sent } = m900ProFixture({ wired: true, model: null });
+  const status = await client.readStatus();
+  assert.equal(status.dpi, 2000);
+  assert.equal(status.ui?.settingsReady, false);
+  await assert.rejects(() => client.setPollingRate(1000), /confirm its identity/);
+  assert.equal(status.liftOffDistance, null);
+  await assert.rejects(() => client.setLiftOffDistance("High"));
+  assert.ok(sent.every((report) => report.reportId === 0xa0));
+});
+
+test("M900 Pro wireless lift-off edits preserve the rest of the live report", async () => {
+  const { client, pushModel, sent, sensor } = m900ProFixture();
+  await client.open();
+  pushModel(0x3d);
   assert.equal((await client.readStatus()).liftOffDistance, "Low");
   assert.equal(await client.setLiftOffDistance("High"), "High");
-  const expected = original.slice();
+  const expected = sensor.slice();
   expected[3] = 0x10;
   expected[51] = 0x82;
   assert.deepEqual(sent.filter((report) => report.reportId === 0x04), [
     { reportId: 0x04, data: [...expected.subarray(1)] },
   ]);
 
-  const otherMouse = Uint8Array.of(0x55, 0x40, 0x01, 0x25);
-  listeners.get("inputreport")?.({ reportId: 0x03, data: new DataView(otherMouse.buffer) });
+  pushModel(0x55);
   await assert.rejects(() => client.setLiftOffDistance("Low"));
   assert.equal(sent.filter((report) => report.reportId === 0x04).length, 1);
+});
+
+test("a receiver model change during the write gap cancels the queued M900 Pro write", async () => {
+  for (const edit of [
+    (client: AttackSharkHidClient) => client.setDpiStageValue(0, 1200),
+    (client: AttackSharkHidClient) => client.setLiftOffDistance("High"),
+  ]) {
+    const { client, pushModel, sent, sensorRead } = m900ProFixture({ receiverWriteGapMs: 200 });
+    await client.open();
+    pushModel(0x3d);
+    const pending = assert.rejects(() => edit(client), /confirm its identity/);
+    await sensorRead;
+    await setImmediate();
+    assert.ok(sent.every((report) => report.reportId === 0xa0));
+    pushModel(0x55);
+    await pending;
+    assert.ok(sent.every((report) => report.reportId === 0xa0));
+  }
 });
 
 test("unknown receiver model ids neither rename the unit nor count as battery", async () => {

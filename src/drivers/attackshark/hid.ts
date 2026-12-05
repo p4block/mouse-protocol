@@ -7,6 +7,7 @@ import {
   buildX11DpiReport,
   decodeX11DpiReport,
   nearestX11Dpi,
+  x11DpiChecksum,
   X11_DPI_DEFAULT_ACTIVE,
   X11_DPI_DEFAULT_STAGES,
   X11_DPI_MAX,
@@ -737,8 +738,13 @@ export class AttackSharkHidClient {
       }
       return;
     }
-    if (packet[0] === BATTERY_REPORT_ID && packet[2] === 0x40) {
-      this.m900ProSeen = packet[1] === DELUX_M900_PRO_MODEL_ID;
+    if (packet.length === RECEIVER_MESSAGE_BYTES && packet[0] === BATTERY_REPORT_ID && packet[2] === 0x40) {
+      const seen = packet[1] === DELUX_M900_PRO_MODEL_ID;
+      if (this.m900ProSeen !== seen) {
+        this.m900ProDpi = null;
+        this.m900ProLod = null;
+      }
+      this.m900ProSeen = seen;
     }
     if (packet[0] === BATTERY_REPORT_ID && X11_RECEIVER_MODELS.has(packet[1])) {
       const runtime = x11RuntimeFor(this.device.productId);
@@ -792,7 +798,7 @@ export class AttackSharkHidClient {
   async close(): Promise<void> {
     this.m900ProSeen = false;
     this.m900ProWired = false;
-    this.m900ProWiredDpi = null;
+    this.m900ProDpi = null;
     this.m900ProLod = null;
     this.lastStatus = null;
     this.x11ActivityAt = null;
@@ -814,8 +820,15 @@ export class AttackSharkHidClient {
   }
 
   private get m900ProLodReachable(): boolean {
-    return this.m900ProWired || (this.family === "1d57-x11" && this.device.productId === X11_WIRELESS_PID
-      && this.m900ProSeen && this.receiverModelId === DELUX_M900_PRO_MODEL_ID && this.x11ConfigReachable);
+    return this.m900ProWired || (this.m900ProWireless && this.m900ProSeen && this.x11ConfigReachable);
+  }
+
+  private get m900ProWireless(): boolean {
+    return this.device.productId === X11_WIRELESS_PID && this.receiverModelId === DELUX_M900_PRO_MODEL_ID;
+  }
+
+  private requireM900ProSettings(): void {
+    if (!this.m900ProLodReachable) throw new Error("The M900 Pro did not confirm its identity.");
   }
 
   private m900ProSeen = false;
@@ -823,7 +836,7 @@ export class AttackSharkHidClient {
   private get m900ProCable(): boolean {
     return this.device.vendorId === VID_1D57 && this.device.productId === DELUX_M900_PRO_WIRED_PID;
   }
-  private m900ProWiredDpi: X11DpiState | null = null;
+  private m900ProDpi: X11DpiState | null = null;
   private m900ProLod: "Low" | "High" | null = null;
 
   private async readM900ProSensorReport(): Promise<Uint8Array | null> {
@@ -837,23 +850,22 @@ export class AttackSharkHidClient {
         : reply.subarray(0, size);
       if (report.length !== size || report[0] !== X11_DPI_REPORT_ID || report[1] !== size
         || report[2] !== 1 || (report[3] >> 4) > 1) continue;
-      const checksum = report.subarray(3, 50).reduce((sum, byte) => sum + byte, 0);
-      if (checksum === ((report[50] << 8) | report[51])) return report;
+      if (x11DpiChecksum(report) === ((report[50] << 8) | report[51])) return report;
     }
     return null;
   }
 
-  private async readM900ProWiredDpi(): Promise<X11DpiState | null> {
+  private async readM900ProDpi(): Promise<X11DpiState | null> {
     const report = await this.readM900ProSensorReport();
-    if (!report) return null;
+    if (!report || (!this.m900ProCable && !this.m900ProLodReachable)) return null;
     this.m900ProLod = report[3] >> 4 === 1 ? "High" : "Low";
     // The short wired report uses 0x34 in its length byte. The DPI codec
     // expects 0x38, and the length byte is outside the checksum.
     report[1] = 0x38;
     const decoded = decodeX11DpiReport(report);
     if (!decoded) return null;
-    this.m900ProWiredDpi = { ...decoded, stages: [...decoded.stages] };
-    return this.m900ProWiredDpi;
+    this.m900ProDpi = { ...decoded, stages: [...decoded.stages] };
+    return this.m900ProDpi;
   }
 
   private async readM900ProPollingRate(): Promise<number> {
@@ -1029,25 +1041,12 @@ export class AttackSharkHidClient {
         }
       });
     }
-    if (this.m900ProCable && this.m900ProWiredDpi === null) {
-      await this.exclusive(() => this.readM900ProWiredDpi()).catch(() => null);
-    }
-    if (!this.m900ProWired && this.m900ProLodReachable && this.m900ProLod === null) {
-      await this.exclusive(async () => {
-        try {
-          const report = await this.readM900ProSensorReport();
-          if (report && this.m900ProLodReachable) {
-            this.m900ProLod = report[3] >> 4 === 1 ? "High" : "Low";
-            if (!this.m900ProWired) x11DpiStateFor(this.device.productId).base = report;
-          }
-        } catch {
-          // A sleeping mouse or unavailable feature collection leaves LOD hidden.
-        }
-      });
+    if ((this.m900ProCable || this.m900ProLodReachable) && this.m900ProDpi === null) {
+      await this.exclusive(() => this.readM900ProDpi()).catch(() => null);
     }
     const m900ProLod = this.m900ProLodReachable ? this.m900ProLod : null;
-    const cachedDpi = this.m900ProCable
-      ? this.m900ProWiredDpi
+    const cachedDpi = this.m900ProCable || this.m900ProWireless
+      ? this.m900ProDpi
       : this.x11DpiSupported ? x11DpiStateFor(this.device.productId) : null;
     const dpiState = confirmedX11 && !cachedDpi?.base ? null : cachedDpi;
     if (dpiState) {
@@ -1074,7 +1073,8 @@ export class AttackSharkHidClient {
       name: this.displayName(),
       ui: {
         family: "attackshark",
-        settingsReady: this.m900ProCable ? this.m900ProWired && dpiState !== null
+        settingsReady: this.m900ProCable || this.m900ProWireless
+          ? this.m900ProLodReachable && dpiState !== null
           : this.family === "1d57" || this.family === "25a7"
             || (this.family === "1d57-x11" && this.x11ConfigReachable),
         hideUnsupportedPollingRates: true,
@@ -1128,8 +1128,8 @@ export class AttackSharkHidClient {
             }),
           } : {}),
           activeDpiStage: Math.max(0, enabledStages.indexOf(dpiState.activeStage - 1)),
-          angleSnapping: dpiState.angleSnap,
-          rippleControl: dpiState.rippleControl,
+          ...(!this.m900ProCable && !this.m900ProWireless
+            ? { angleSnapping: dpiState.angleSnap, rippleControl: dpiState.rippleControl } : {}),
         }
         : {}),
       pollingRateHz,
@@ -1152,16 +1152,20 @@ export class AttackSharkHidClient {
   }
 
   async setPollingRate(pollingRateHz: number): Promise<number> {
-    if (this.m900ProCable && !this.m900ProWired) throw new Error("The M900 Pro did not confirm its identity.");
-    if (this.m900ProWired) {
+    if (this.m900ProCable || this.m900ProWireless) {
+      this.requireM900ProSettings();
       const entry = POLLING_RATES_1D57.find(([, hz]) => hz === pollingRateHz);
       if (!entry) throw new RangeError(`This mouse does not support ${pollingRateHz} Hz.`);
       return this.exclusive(async () => {
-        if (await this.readM900ProPollingRate() !== pollingRateHz) {
-          await this.write1d57PollingRate(entry[0]);
+        const current = await this.readM900ProPollingRate();
+        this.requireM900ProSettings();
+        if (!current) throw new Error("The M900 Pro did not return its polling rate.");
+        if (current !== pollingRateHz) {
+          await this.write1d57PollingRate(entry[0], false, () => this.requireM900ProSettings());
           if (await this.readM900ProPollingRate() !== pollingRateHz) {
             throw new Error("The M900 Pro did not confirm the polling rate.");
           }
+          this.requireM900ProSettings();
         }
         if (this.lastStatus) this.lastStatus = { ...this.lastStatus, pollingRateHz };
         return pollingRateHz;
@@ -1231,9 +1235,7 @@ export class AttackSharkHidClient {
    * every edit carries the whole table, built on the last read-back report
    * when there is one so bytes the edit does not touch are kept.
    */
-  private async writeX11Dpi(): Promise<void> {
-    const state = this.m900ProWired ? this.m900ProWiredDpi : x11DpiStateFor(this.device.productId);
-    if (!state) throw new Error("The M900 Pro did not return its live sensor settings.");
+  private async writeX11Dpi(state: X11DpiState): Promise<void> {
     const report = buildX11DpiReport({
       stages: state.stages,
       activeStage: state.activeStage,
@@ -1243,20 +1245,36 @@ export class AttackSharkHidClient {
       enabledMask: state.enabledMask,
       base: state.base,
     });
-    if (this.m900ProWired) {
-      report[1] = report.length;
-      await this.sendConfigReport(X11_DPI_REPORT_ID, report.subarray(1));
-      const verified = await this.readM900ProWiredDpi();
-      if (!verified || verified.activeStage !== state.activeStage
-        || verified.stages.some((dpi, stage) => dpi !== state.stages[stage])) {
-        throw new Error("The M900 Pro did not confirm the DPI settings.");
-      }
-      return;
-    }
     if (this.x11ReadBack) await this.sendX11Confirmed(report);
     else await this.sendConfigReport(X11_DPI_REPORT_ID, report.subarray(1));
     state.base = report.slice();
     await this.delay(CMD_DELAY_MS);
+  }
+
+  private async writeM900ProDpi(state: X11DpiState, previous: X11DpiState): Promise<void> {
+    if (!previous.base) throw new Error("The M900 Pro did not return its live sensor settings.");
+    const report = new Uint8Array(previous.base);
+    const encoded = buildX11DpiReport({ ...state, wired: this.m900ProCable });
+    // Preserve the model-specific fields and every untouched DPI slot.
+    for (let stage = 0; stage < state.stages.length; stage++) {
+      if (state.stages[stage] === previous.stages[stage]) continue;
+      const bit = 1 << stage;
+      report[6] = (report[6] & ~bit) | (encoded[6] & bit);
+      report[7] = (report[7] & ~bit) | (encoded[7] & bit);
+      report[8 + stage] = encoded[8 + stage];
+      report[16 + stage] = encoded[16 + stage];
+    }
+    if (state.activeStage !== previous.activeStage) report[24] = state.activeStage;
+    report[1] = report.length;
+    const checksum = x11DpiChecksum(report);
+    report[50] = checksum >> 8;
+    report[51] = checksum & 0xff;
+    await this.sendConfigReport(X11_DPI_REPORT_ID, report.subarray(1), () => this.requireM900ProSettings());
+    const verified = await this.readM900ProDpi();
+    if (!verified || !this.m900ProLodReachable || verified.activeStage !== state.activeStage
+      || verified.stages.some((dpi, stage) => dpi !== state.stages[stage])) {
+      throw new Error("The M900 Pro did not confirm the DPI settings.");
+    }
   }
 
   /**
@@ -1267,7 +1285,6 @@ export class AttackSharkHidClient {
    * otherwise fall back to the product id.
    */
   private x11UsesShortDpiReport(): boolean {
-    if (this.m900ProWired) return true;
     const declared = x11ConfigReportBytes(this.device);
     if (declared === 51) return true;
     if (declared === 55) return false;
@@ -1465,6 +1482,9 @@ export class AttackSharkHidClient {
           // Bridge can reuse the browser-side object after USB re-enumeration
           // while its native handle has already been dropped.
           reopened = true;
+          this.m900ProWired = false;
+          this.m900ProDpi = null;
+          this.m900ProLod = null;
           await this.device.close().catch(() => undefined);
           await this.device.open();
           attempt--;
@@ -1506,11 +1526,6 @@ export class AttackSharkHidClient {
    */
   private async x11DpiForEdit(): Promise<X11DpiState> {
     this.requireX11Dpi();
-    if (this.m900ProWired) {
-      const state = await this.readM900ProWiredDpi();
-      if (!state) throw new Error("The M900 Pro did not return its live sensor settings.");
-      return state;
-    }
     if (this.x11ReadBack && !(await this.readX11DpiState())
       && x11RuntimeFor(this.device.productId).readBackWorks) {
       throw new Error("The mouse did not answer; move it to wake it up and try again.");
@@ -1532,12 +1547,15 @@ export class AttackSharkHidClient {
    * back. Held exclusively so no other read or edit slips its own request in
    * between and so no read lands between this edit's read and its write.
    */
-  private editX11<T>(apply: (state: X11DpiState) => Promise<T>): Promise<T> {
+  private editX11<T>(apply: (state: X11DpiState, write: () => Promise<void>) => Promise<T>): Promise<T> {
+    const m900Pro = this.m900ProCable || this.m900ProWireless;
     return this.exclusive(async () => {
-      const state = await this.x11DpiForEdit();
+      if (m900Pro) this.requireM900ProSettings();
+      const state = m900Pro ? await this.readM900ProDpi() : await this.x11DpiForEdit();
+      if (!state) throw new Error("The M900 Pro did not return its live sensor settings.");
       const previous = { ...state, stages: [...state.stages] };
       try {
-        return await apply(state);
+        return await apply(state, () => m900Pro ? this.writeM900ProDpi(state, previous) : this.writeX11Dpi(state));
       } catch (error) {
         Object.assign(state, previous);
         throw error;
@@ -1548,10 +1566,10 @@ export class AttackSharkHidClient {
   /** Sets the active stage's DPI, preserving the other five. */
   async setDpi(dpi: number, _dpiY?: number): Promise<number> {
     if (this.x3Active) return this.setDpiStageValue(x3StateFor(this.device.productId).settings.activeStage, dpi);
-    return this.editX11(async (state) => {
+    return this.editX11(async (state, write) => {
       const value = nearestX11Dpi(dpi);
       state.stages[state.activeStage - 1] = value;
-      await this.writeX11Dpi();
+      await write();
       if (this.lastStatus) this.lastStatus = { ...this.lastStatus, dpi: value };
       return value;
     });
@@ -1566,11 +1584,11 @@ export class AttackSharkHidClient {
       });
       return dpi;
     }
-    return this.editX11(async (state) => {
+    return this.editX11(async (state, write) => {
       const hardware = this.x11HardwareStage(state, stage);
       const value = nearestX11Dpi(dpi);
       state.stages[hardware] = value;
-      await this.writeX11Dpi();
+      await write();
       if (this.lastStatus) {
         this.lastStatus = {
           ...this.lastStatus,
@@ -1590,10 +1608,10 @@ export class AttackSharkHidClient {
       });
       return stage;
     }
-    return this.editX11(async (state) => {
+    return this.editX11(async (state, write) => {
       const hardware = this.x11HardwareStage(state, stage);
       state.activeStage = hardware + 1;
-      await this.writeX11Dpi();
+      await write();
       if (this.lastStatus) {
         this.lastStatus = {
           ...this.lastStatus,
@@ -1606,28 +1624,30 @@ export class AttackSharkHidClient {
   }
 
   async setAngleSnapping(enabled: boolean): Promise<boolean> {
+    if (this.m900ProCable || this.m900ProWireless) throw new Error("This setting is unavailable on the M900 Pro.");
     if (this.x3Active) {
       await this.applyX3((s) => { s.angleSnap = enabled; });
       return enabled;
     }
-    return this.editX11(async (state) => {
+    return this.editX11(async (state, write) => {
       if (this.receiverModelId === X11_MODEL_ID && !state.base) throw new Error("The mouse did not return its DPI table.");
       state.angleSnap = enabled;
-      await this.writeX11Dpi();
+      await write();
       if (this.lastStatus) this.lastStatus = { ...this.lastStatus, angleSnapping: enabled };
       return enabled;
     });
   }
 
   async setRippleControl(enabled: boolean): Promise<boolean> {
+    if (this.m900ProCable || this.m900ProWireless) throw new Error("This setting is unavailable on the M900 Pro.");
     if (this.x3Active) {
       await this.applyX3((s) => { s.ripple = enabled; });
       return enabled;
     }
-    return this.editX11(async (state) => {
+    return this.editX11(async (state, write) => {
       if (this.receiverModelId === X11_MODEL_ID && !state.base) throw new Error("The mouse did not return its DPI table.");
       state.rippleControl = enabled;
-      await this.writeX11Dpi();
+      await write();
       if (this.lastStatus) this.lastStatus = { ...this.lastStatus, rippleControl: enabled };
       return enabled;
     });
@@ -1778,7 +1798,7 @@ export class AttackSharkHidClient {
       if (!Number.isInteger(count) || count < 1 || count > X11_DPI_STAGE_COUNT) {
         throw new RangeError(`This mouse has 1 to ${X11_DPI_STAGE_COUNT} DPI stages.`);
       }
-      return this.editX11(async (state) => {
+      return this.editX11(async (state, write) => {
         if (!state.base) throw new Error("The mouse did not return its DPI table.");
         const enabled = x11EnabledStages(state);
         const disabled = state.stages.map((_, index) => index).filter((index) => !enabled.includes(index));
@@ -1789,7 +1809,7 @@ export class AttackSharkHidClient {
         const stageMask = (1 << X11_DPI_STAGE_COUNT) - 1;
         state.enabledMask = next.reduce((mask, index) => mask | (1 << index), state.enabledMask & ~stageMask);
         if (!next.includes(state.activeStage - 1)) state.activeStage = next.at(-1)! + 1;
-        await this.writeX11Dpi();
+        await write();
         return count;
       });
     }
@@ -1810,12 +1830,12 @@ export class AttackSharkHidClient {
     if (!match) throw new TypeError("DPI stage colour must be #rrggbb.");
     const rgb = [0, 2, 4].map((i) => parseInt(match[1].slice(i, i + 2), 16)) as unknown as X3Rgb;
     if (this.x11ReadBack) {
-      return this.editX11(async (state) => {
+      return this.editX11(async (state, write) => {
         if (!state.base) throw new Error("The mouse did not return its DPI table.");
         const index = this.x11HardwareStage(state, stage);
         state.base = state.base.slice();
         state.base.set(rgb, 25 + index * 3);
-        await this.writeX11Dpi();
+        await write();
         return color.toLowerCase();
       });
     }
@@ -1896,14 +1916,13 @@ export class AttackSharkHidClient {
         report[3] = value;
         report[50] = checksum >> 8;
         report[51] = checksum & 0xff;
-        await this.sendConfigReport(X11_DPI_REPORT_ID, new Uint8Array(report.subarray(1)));
+        await this.sendConfigReport(X11_DPI_REPORT_ID, new Uint8Array(report.subarray(1)), () => this.requireM900ProSettings());
         const applied = await this.readM900ProSensorReport();
         if (!applied || !this.m900ProLodReachable || applied[3] !== value) {
           this.m900ProLod = null;
           throw new Error("The M900 Pro did not confirm the lift-off distance.");
         }
         this.m900ProLod = lod;
-        if (!this.m900ProWired) x11DpiStateFor(this.device.productId).base = applied;
         return lod;
       });
     }
@@ -1997,11 +2016,11 @@ export class AttackSharkHidClient {
 
   // ── 0x1d57 low-level ──────────────────────────────────────────────────
 
-  private async write1d57PollingRate(rateByte: number, confirm = false): Promise<void> {
+  private async write1d57PollingRate(rateByte: number, confirm = false, beforeSend?: () => void): Promise<void> {
     await this.open();
     const report = new Uint8Array([POLLING_REPORT_ID, 0x09, 0x01, rateByte, 0xff - rateByte, 0, 0, 0, 0]);
     if (confirm) await this.sendX11Confirmed(report);
-    else await this.sendConfigReport(POLLING_REPORT_ID, report.subarray(1));
+    else await this.sendConfigReport(POLLING_REPORT_ID, report.subarray(1), beforeSend);
     await this.delay(CMD_DELAY_MS);
   }
 
